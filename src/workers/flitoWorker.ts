@@ -112,8 +112,50 @@ function postStatus(stage: WorkerStage, message: string, requestId?: string, pro
 
 function postError(requestId: string, error: unknown): void {
   const text = error instanceof Error ? error.message : String(error)
-  const reply: WorkerReply = { type: 'reply', requestId, ok: false, error: text }
+  const reply: WorkerReply = { type: 'reply', requestId, ok: false, error: text, superseded: error instanceof SupersededError }
   postMessageSafe(reply)
+}
+
+// ---------------------------------------------------------------------------
+// One job at a time
+// ---------------------------------------------------------------------------
+//
+// ONNX Runtime's WebGPU build suspends its WebAssembly stack while it waits for the GPU. A second
+// call entering the runtime during that wait corrupts it ("memory access out of bounds", failed
+// buffer downloads). So requests run strictly one after another, and a generation that a newer
+// image or generation has made pointless stops at its next step instead of holding up the queue.
+
+class SupersededError extends Error {
+  constructor() {
+    super('Replaced by a newer request.')
+    this.name = 'SupersededError'
+  }
+}
+
+let jobQueue: Promise<void> = Promise.resolve()
+let nextJobSeq = 0
+/** Sequence number of the job that is running. */
+let activeJobSeq = 0
+/** Sequence number of the newest image/generation job received. */
+let newestWorkSeq = 0
+
+/** Throws when the running job has been replaced by a newer one. Call between GPU runs. */
+function throwIfSuperseded(): void {
+  if (activeJobSeq < newestWorkSeq) throw new SupersededError()
+}
+
+/** Run a part, naming it in any error so a failure can be traced to a file. */
+async function runSession(
+  session: ort.InferenceSession,
+  part: PartEntry,
+  feeds: Record<string, ort.Tensor>,
+): Promise<ort.InferenceSession.OnnxValueMapType> {
+  throwIfSuperseded()
+  try {
+    return await session.run(feeds)
+  } catch (error) {
+    throw new Error(`${part.file} failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
 }
 
 function formatMegabytes(bytes: number): string {
@@ -288,6 +330,7 @@ function getModel(baseUrl: string, requestId?: string): Promise<LoadedModel> {
 // ---------------------------------------------------------------------------
 
 async function createSession(model: LoadedModel, part: PartEntry, cache: Cache | null): Promise<ort.InferenceSession> {
+  throwIfSuperseded()
   const bytes = new Uint8Array(await partBytes(model, part, cache))
   try {
     return await ort.InferenceSession.create(bytes, {
@@ -325,7 +368,7 @@ async function runChain(
         if (!tensor) throw new Error(`${part.file} needs '${name}', which no earlier part produced.`)
         feeds[name] = tensor
       }
-      const outputs = await session.run(feeds)
+      const outputs = await runSession(session, part, feeds)
       for (const name of part.outputs) {
         const tensor = outputs[name]
         if (!tensor) throw new Error(`${part.file} did not produce '${name}'.`)
@@ -467,7 +510,9 @@ async function decodeGaussians(
   let session = await createSession(model, stage.embed, cache)
   try {
     for (const start of chunkStarts) {
-      const out = await session.run({ coord: new ort.Tensor('float32', paddedChunk(coord, start, 3), [QUERY_CHUNK, 3]) })
+      const out = await runSession(session, stage.embed, {
+        coord: new ort.Tensor('float32', paddedChunk(coord, start, 3), [QUERY_CHUNK, 3]),
+      })
       const rows = Math.min(count, start + QUERY_CHUNK) - start
       query.set(floatData(out.query, 'query').subarray(0, rows * dim), start * dim)
     }
@@ -482,7 +527,7 @@ async function decodeGaussians(
     session = await createSession(model, stage.cross[block], cache)
     try {
       for (const start of chunkStarts) {
-        const out = await session.run({
+        const out = await runSession(session, stage.cross[block], {
           query: new ort.Tensor('float32', paddedChunk(query, start, dim), [QUERY_CHUNK, dim]),
           latent: latentTokens,
         })
@@ -510,7 +555,7 @@ async function decodeGaussians(
             mask[t] = 1
             cells.set(query.subarray(voxel * dim, (voxel + 1) * dim), t * dim)
           }
-          const out = await session.run({
+          const out = await runSession(session, stage.self[block][layer], {
             cells: new ort.Tensor('float32', cells, [batch.windows, batch.length, dim]),
             mask: new ort.Tensor('float32', mask, [batch.windows, batch.length]),
           })
@@ -535,7 +580,7 @@ async function decodeGaussians(
   session = await createSession(model, stage.head, cache)
   try {
     for (const start of chunkStarts) {
-      const out = await session.run({
+      const out = await runSession(session, stage.head, {
         query: new ort.Tensor('float32', paddedChunk(query, start, dim), [QUERY_CHUNK, dim]),
         coord: new ort.Tensor('float32', paddedChunk(coord, start, 3), [QUERY_CHUNK, 3]),
       })
@@ -751,10 +796,19 @@ async function handleRemoveBackground(requestId: string, payload: RemoveBackgrou
   postMessageSafe({ type: 'reply', requestId, ok: true, result }, [result.mask as ArrayBuffer])
 }
 
-workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+workerScope.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const { data } = event
+  const seq = (nextJobSeq += 1)
+  // A new image or generation replaces any generation still running or waiting.
+  if (data.type === 'run-inference' || data.type === 'remove-background') newestWorkSeq = seq
+  jobQueue = jobQueue.then(() => runJob(seq, data))
+}
 
+async function runJob(seq: number, data: WorkerRequest): Promise<void> {
+  activeJobSeq = seq
   try {
+    if (data.type === 'run-inference') throwIfSuperseded()
+
     if (data.type === 'load-model') {
       await handleLoadModel(data.requestId, data.payload)
       return

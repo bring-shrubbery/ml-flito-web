@@ -14,7 +14,7 @@ import {
   DEFAULT_SEED,
   DEFAULT_SH_DEGREE,
 } from './lib/flitoConstants'
-import { FlitoWorkerClient } from './lib/flitoWorkerClient'
+import { FlitoWorkerClient, SupersededError } from './lib/flitoWorkerClient'
 import {
   applyForegroundMask,
   imageFileToRgba,
@@ -353,6 +353,7 @@ function App() {
     setIsBusy(true)
     setStatusText('Starting generation…')
     const startTime = performance.now()
+    let superseded = false
 
     try {
       const inference = await workerRef.current.runInference({
@@ -411,12 +412,17 @@ function App() {
         setWorkerProgress(undefined)
       })
     } catch (error) {
+      // A newer image or generation took over: it owns the status and busy state now.
+      if (error instanceof SupersededError) {
+        superseded = true
+        return
+      }
       setErrorText(error instanceof Error ? error.message : String(error))
       setStatusText('Generation failed.')
       setWorkerStage('idle')
       setWorkerProgress(undefined)
     } finally {
-      setIsBusy(false)
+      if (!superseded) setIsBusy(false)
     }
   }
 

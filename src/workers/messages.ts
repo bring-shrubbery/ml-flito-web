@@ -102,6 +102,8 @@ export type WorkerReply =
       requestId: string
       ok: false
       error: string
+      /** True when the request was dropped because a newer image or generation replaced it. */
+      superseded?: boolean
     }
 
 export type WorkerMessage = WorkerStatusMessage | WorkerReply

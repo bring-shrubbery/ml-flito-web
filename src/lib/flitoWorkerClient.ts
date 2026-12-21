@@ -15,6 +15,14 @@ interface PendingRequest {
   reject: (error: Error) => void
 }
 
+/** Rejection for a request the worker dropped because a newer one replaced it. Not a failure. */
+export class SupersededError extends Error {
+  constructor() {
+    super('Replaced by a newer request.')
+    this.name = 'SupersededError'
+  }
+}
+
 function createRequestId(): string {
   return typeof crypto !== 'undefined' && 'randomUUID' in crypto
     ? crypto.randomUUID()
@@ -102,7 +110,7 @@ export class FlitoWorkerClient {
     this.pending.delete(message.requestId)
 
     if (!message.ok) {
-      pending.reject(new Error(message.error))
+      pending.reject(message.superseded ? new SupersededError() : new Error(message.error))
       return
     }
 
