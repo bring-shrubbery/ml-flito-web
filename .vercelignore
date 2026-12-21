@@ -1,0 +1,3 @@
+public/models/*.onnx
+public/models/*.onnx.data
+public/models/flito_web.json
