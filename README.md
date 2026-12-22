@@ -10,6 +10,9 @@ This project lets you:
 
 It is the sibling of [ml-sharp-web](https://github.com/bring-shrubbery/ml-sharp-web): same UI, different model. SHARP turns a photo into a view of a scene; FLiTo generates a complete object you can orbit around.
 
+<img width="1135" height="850" alt="Screenshot 2026-12-22 at 08 57 25" src="https://github.com/user-attachments/assets/892510c2-0d70-4a08-a9ae-a042d9080902" />
+
+
 ## Links
 
 - Project repo: [bring-shrubbery/ml-flito-web](https://github.com/bring-shrubbery/ml-flito-web)
